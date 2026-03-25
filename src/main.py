@@ -1,29 +1,59 @@
 import os
-import asyncio
-from hivemind.core.agent import Agent
-from hivemind.core.swarm import Swarm
-from hivemind.protocols.scraping import ScrapeProtocol
+import time
+import random
+import multiprocessing as mp
+from typing import Callable, Dict, List, Tuple
 
-# Initialize the Hivemind agent
-agent = Agent()
+from .utils import hash_url, split_urls
+from .worker import Worker
 
-# Create a new scraping swarm
-scrape_swarm = Swarm(agent, ScrapeProtocol)
+class TaskScheduler:
+    def __init__(self, num_workers: int, task_queue: mp.Queue, result_queue: mp.Queue):
+        self.num_workers = num_workers
+        self.task_queue = task_queue
+        self.result_queue = result_queue
+        self.workers = [Worker(task_queue, result_queue) for _ in range(num_workers)]
+        self.active_tasks: Dict[str, Tuple[Callable, List[str]]] = {}
 
-# Add worker agents to the swarm
-async def recruit_workers():
-    for _ in range(100):
-        worker = Agent()
-        await scrape_swarm.add_worker(worker)
+    def start(self):
+        for worker in self.workers:
+            worker.start()
 
-asyncio.create_task(recruit_workers())
+    def schedule_task(self, task_fn: Callable, urls: List[str]):
+        task_id = hash_url(','.join(urls))
+        self.active_tasks[task_id] = (task_fn, urls)
+        for url in urls:
+            self.task_queue.put((task_id, url))
 
-# Start the scraping process
-async def start_scraping():
-    await scrape_swarm.start()
-    await scrape_swarm.wait_until_complete()
+    def monitor_tasks(self):
+        while True:
+            result = self.result_queue.get()
+            task_id, url, data = result
+            if task_id in self.active_tasks:
+                task_fn, urls = self.active_tasks[task_id]
+                task_fn(url, data)
+                urls.remove(url)
+                if not urls:
+                    del self.active_tasks[task_id]
 
-asyncio.create_task(start_scraping())
+def main():
+    num_workers = os.cpu_count() or 4
+    task_queue = mp.Queue()
+    result_queue = mp.Queue()
+    scheduler = TaskScheduler(num_workers, task_queue, result_queue)
+    scheduler.start()
 
-# Keep the main thread alive
-asyncio.get_event_loop().run_forever()
+    # Example usage
+    def scrape_website(url, data):
+        print(f'Scraped data from {url}: {data}')
+
+    urls = split_urls(['https://example.com', 'https://example.org', 'https://example.net'])
+    scheduler.schedule_task(scrape_website, urls)
+
+    try:
+        while True:
+            scheduler.monitor_tasks()
+            time.sleep(1)
+    except KeyboardInterrupt:
+        for worker in scheduler.workers:
+            worker.terminate()
